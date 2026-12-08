@@ -1,16 +1,43 @@
 #!/usr/bin/env node
 
-const fs = require('fs');
+const fs = require('node:fs/promises');
 const { CloudFormationClient, ValidateTemplateCommand } = require('@aws-sdk/client-cloudformation');
 const packageName = require('./package.json').name;
 
 /**
  * aws-template-validator - ☁️ AWS CloudFormation Template Validator — Validate JSON/YAML templates directly with AWS
- * @version: v1.1.1
+ * @version: v1.1.3
  * @link: https://github.com/tutyamxx/aws-template-validator
  * @license: MIT
  **/
 
+
+const awsRegions = [
+    'us-east-1',      // --| N. Virginia (The "Main" hub)
+    'us-west-2',      // --| Oregon (West Coast fallback)
+    'eu-west-1',      // --| Ireland (Major European hub)
+    'ap-southeast-1'  // --| Singapore (Major Asia hub)
+];
+
+const clients = new Map();
+
+/**
+ * Reuse a client for each region reached during validation.
+ *
+ * @param {string} region
+ * @returns {CloudFormationClient}
+ */
+const getClient = (region) => {
+    if (!clients.has(region)) {
+        clients.set(region, new CloudFormationClient({
+            region,
+            maxAttempts: 2,
+            requestHandler: { connectionTimeout: 3000, requestTimeout: 10000, throwOnRequestTimeout: true }
+        }));
+    }
+
+    return clients.get(region);
+};
 
 /**
  * Validate a CloudFormation template file with `AWS CloudFormation API (SDK v3)`.
@@ -23,17 +50,11 @@ const packageName = require('./package.json').name;
  * @returns {Promise<void>} Resolves if validation passes, or exits the process on failure.
  */
 const validateWithAWS = async (templateFile) => {
-    const AwsRegions = [
-        'us-east-1',      // --| N. Virginia (The "Main" hub)
-        'us-west-2',      // --| Oregon (West Coast fallback)
-        'eu-west-1',      // --| Ireland (Major European hub)
-        'ap-southeast-1'  // --| Singapore (Major Asia hub)
-    ];
-    const templateBody = fs.readFileSync(templateFile, 'utf-8');
+    const templateBody = await fs.readFile(templateFile, 'utf-8');
 
-    for (const region of AwsRegions) {
+    for (const region of awsRegions) {
         try {
-            const client = new CloudFormationClient({ region });
+            const client = getClient(region);
             const command = new ValidateTemplateCommand({ TemplateBody: templateBody });
             await client.send(command);
 
@@ -42,14 +63,16 @@ const validateWithAWS = async (templateFile) => {
             return;
         } catch (err) {
             // --| If it's a validation error (400), don't retry in another region. A bad template is bad everywhere.
-            if (err.name === 'ValidationError' || err.$metadata?.httpStatusCode === 400) {
+            if (err?.name === 'ValidationError' || err?.$metadata?.httpStatusCode === 400) {
                 console.error('☁️ AWS Validation Template Syntax Error:');
-                console.error(err.message);
+                console.error(err?.message ?? err);
 
                 process.exit(1);
             }
 
-            console.warn(`☁️ AWS region ${region} failed or unreachable. Trying next...`);
+            if (region !== awsRegions.at(-1)) {
+                console.warn(`☁️ AWS region ${region} failed or unreachable. Trying next...`);
+            }
         }
     }
 
@@ -57,19 +80,26 @@ const validateWithAWS = async (templateFile) => {
     process.exit(1);
 };
 
-// --| CLI logic: run only if executed directly
-if (require.main === module) {
+/** @returns {Promise<void>} Run the command-line validator. */
+const runCli = async () => {
     const [,, templateFile] = process.argv;
 
     if (!templateFile) {
         console.error(`Usage: npx ${packageName} <template-file>.yaml`);
-        process.exit(1);
+        return process.exit(1);
     }
 
-    validateWithAWS(templateFile).catch(err => {
+    try {
+        await validateWithAWS(templateFile);
+    } catch (err) {
         console.error('☁️ An unexpected error occurred:', err?.message ?? err);
         process.exit(1);
-    })
+    }
+};
+
+// --| CLI logic: run only if executed directly
+if (require.main?.filename === __filename) {
+    void runCli();
 }
 
 // --| CommonJS export
